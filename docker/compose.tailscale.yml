@@ -1,0 +1,30 @@
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: vaultnotes-relay
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=true
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    restart: unless-stopped
+
+  sync-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    network_mode: service:tailscale
+    depends_on:
+      - tailscale
+    environment:
+      - VAULTNOTES_BIND=0.0.0.0:8080
+      - VAULTNOTES_DB=/data/sync-server.db
+      - VAULTNOTES_BLOB_DIR=/data/blobs
+    volumes:
+      - sync-data:/data
+    restart: unless-stopped
+
+volumes:
+  tailscale-state:
+  sync-data:
