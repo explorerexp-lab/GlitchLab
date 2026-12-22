@@ -1,22 +1,26 @@
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS vaults (
     vault_id           BLOB PRIMARY KEY,
+    min_key_epoch      INTEGER NOT NULL DEFAULT 1,
     created_at_ms      INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS device_credentials (
-    device_id          BLOB PRIMARY KEY,
     vault_id           BLOB NOT NULL REFERENCES vaults(vault_id),
+    device_id          BLOB NOT NULL,
     signing_pubkey     BLOB NOT NULL,
     token_hash_sha256  BLOB NOT NULL,               -- hashed bearer/device token
+    is_admin           INTEGER NOT NULL DEFAULT 0,
     revoked_at_ms      INTEGER,
-    created_at_ms      INTEGER NOT NULL
+    created_at_ms      INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, device_id),
+    UNIQUE (token_hash_sha256)
 );
 
 CREATE INDEX IF NOT EXISTS idx_creds_vault ON device_credentials(vault_id);
-CREATE INDEX IF NOT EXISTS idx_creds_token_hash ON device_credentials(token_hash_sha256);
 
 -- Monotonic append-only encrypted operation log
 CREATE TABLE IF NOT EXISTS sync_ops (

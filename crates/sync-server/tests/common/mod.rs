@@ -145,7 +145,7 @@ impl TestClient {
             .expect("register_device_for_vault");
 
         let mut db = VaultDb::open_in_memory().expect("open_in_memory VaultDb");
-        db.unlock().expect("unlock VaultDb");
+        db.unlock(&master_key).expect("unlock VaultDb");
         db.init_vault_meta(&vault_id, "argon2id-v1", "{}", b"wmk", b"wrk", key_epoch)
             .expect("init_vault_meta");
 

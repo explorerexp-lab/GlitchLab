@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::StatusCode;
@@ -9,7 +10,11 @@ use sync_proto::{
 };
 use vault_crypto::{generate_signing_keypair, sign_bytes, DeviceKeypair};
 
-use crate::routes::build_router;
+use crate::auth::RateLimiter;
+use crate::routes::{
+    build_router, build_router_with_config, RouterConfig, MAX_OP_PAYLOAD_BYTES,
+    MAX_REVOKE_JSON_BYTES,
+};
 use crate::storage::{is_safe_blob_filename, sha256_bytes, Storage};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -28,6 +33,14 @@ impl Drop for TestServer {
 }
 
 async fn spawn_test_server() -> TestServer {
+    spawn_test_server_inner(None).await
+}
+
+async fn spawn_test_server_with_config(config: RouterConfig) -> TestServer {
+    spawn_test_server_inner(Some(config)).await
+}
+
+async fn spawn_test_server_inner(config: Option<RouterConfig>) -> TestServer {
     let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let blob_dir = std::env::temp_dir().join(format!(
         "sync_server_test_{}_{}",
@@ -35,7 +48,10 @@ async fn spawn_test_server() -> TestServer {
         id
     ));
     let storage = Storage::open_in_memory(&blob_dir).expect("open_in_memory");
-    let app = build_router(storage.clone());
+    let app = match config {
+        Some(cfg) => build_router_with_config(storage.clone(), cfg),
+        None => build_router(storage.clone()),
+    };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -515,3 +531,384 @@ fn safe_blob_filename_rejects_traversal_and_invalid_names() {
     assert!(!is_safe_blob_filename(&format!("{}z.bin", "a".repeat(63))));
     assert!(!is_safe_blob_filename(&format!("{}.bin\0", "a".repeat(64))));
 }
+
+#[tokio::test]
+async fn push_ops_op_id_collision_with_mismatched_payload_or_device_returns_409() {
+    let srv = spawn_test_server().await;
+    let dev1 = register_device(&srv.storage, b"vault-conflict", b"dev-1", "tok-1");
+    let dev2 = register_device(&srv.storage, b"vault-conflict", b"dev-2", "tok-2");
+
+    let op1 = make_signed_op(&dev1, b"op-collide", 1, b"payload-original");
+    let resp1 = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev1.token)
+        .json(&PushOpsRequest { ops: vec![op1] })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    // Same device, same op_id, different payload -> 409 Conflict
+    let mismatch_payload = make_signed_op(&dev1, b"op-collide", 1, b"payload-mutated");
+    let resp2 = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev1.token)
+        .json(&PushOpsRequest {
+            ops: vec![mismatch_payload],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::CONFLICT);
+
+    // Same device, same op_id, different key_epoch -> 409 Conflict
+    let mismatch_epoch = make_signed_op(&dev1, b"op-collide", 2, b"payload-original");
+    let resp3 = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev1.token)
+        .json(&PushOpsRequest {
+            ops: vec![mismatch_epoch],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::CONFLICT);
+
+    // Different device in same vault, same op_id and identical payload -> 409 Conflict
+    let mismatch_device = make_signed_op(&dev2, b"op-collide", 1, b"payload-original");
+    let resp4 = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev2.token)
+        .json(&PushOpsRequest {
+            ops: vec![mismatch_device],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp4.status(), StatusCode::CONFLICT);
+
+    // Original op remains intact
+    let pull: PullOpsResponse = srv
+        .client
+        .get(format!("{}/v1/ops?since=0&limit=10", srv.base_url))
+        .bearer_auth(&dev1.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pull.ops.len(), 1);
+    assert_eq!(
+        BASE64.decode(&pull.ops[0].payload_cipher_b64).unwrap(),
+        b"payload-original"
+    );
+}
+
+#[tokio::test]
+async fn non_admin_device_rejected_with_403_and_admin_revoke_is_idempotent() {
+    let srv = spawn_test_server().await;
+    // First device in vault defaults to admin; subsequent devices default to non-admin.
+    let admin = register_device(&srv.storage, b"vault-adm", b"dev-admin", "tok-admin");
+    let member = register_device(&srv.storage, b"vault-adm", b"dev-member", "tok-member");
+    let target = register_device(&srv.storage, b"vault-adm", b"dev-target", "tok-target");
+
+    // Non-admin cannot revoke another device -> 403 Forbidden
+    let forbidden_resp = srv
+        .client
+        .post(format!("{}/v1/devices/revoke", srv.base_url))
+        .bearer_auth(&member.token)
+        .json(&RevokeDeviceRequest {
+            device_id_b64: BASE64.encode(&target.device_id),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+    // Target device remains authorized
+    let target_ok = srv
+        .client
+        .get(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&target.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(target_ok.status(), StatusCode::OK);
+
+    // Admin revokes target -> 200 OK
+    let first_revoke = srv
+        .client
+        .post(format!("{}/v1/devices/revoke", srv.base_url))
+        .bearer_auth(&admin.token)
+        .json(&RevokeDeviceRequest {
+            device_id_b64: BASE64.encode(&target.device_id),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_revoke.status(), StatusCode::OK);
+    let first_body: RevokeDeviceResponse = first_revoke.json().await.unwrap();
+
+    // Admin revoking already-revoked target is idempotent -> 200 OK with same timestamp
+    let second_revoke = srv
+        .client
+        .post(format!("{}/v1/devices/revoke", srv.base_url))
+        .bearer_auth(&admin.token)
+        .json(&RevokeDeviceRequest {
+            device_id_b64: BASE64.encode(&target.device_id),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_revoke.status(), StatusCode::OK);
+    let second_body: RevokeDeviceResponse = second_revoke.json().await.unwrap();
+    assert_eq!(second_body.revoked_at_ms, first_body.revoked_at_ms);
+}
+
+#[tokio::test]
+async fn push_ops_rejects_key_epoch_downgrade_and_above_i64_max() {
+    let srv = spawn_test_server().await;
+    let dev = register_device(&srv.storage, b"vault-epoch", b"dev-1", "tok-epoch");
+
+    srv.storage
+        .set_min_key_epoch(b"vault-epoch", 5)
+        .await
+        .expect("set_min_key_epoch");
+
+    // Epoch below min_key_epoch (4 < 5) rejected with 409 Conflict
+    let stale_op = make_signed_op(&dev, b"op-stale", 4, b"cipher");
+    let stale_resp = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev.token)
+        .json(&PushOpsRequest {
+            ops: vec![stale_op],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+    // key_epoch > i64::MAX rejected with 400 Bad Request
+    let overflow_op = make_signed_op(&dev, b"op-overflow", (i64::MAX as u64) + 1, b"cipher");
+    let overflow_resp = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev.token)
+        .json(&PushOpsRequest {
+            ops: vec![overflow_op],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Epoch == min_key_epoch succeeds
+    let valid_op = make_signed_op(&dev, b"op-valid", 5, b"cipher");
+    let valid_resp = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev.token)
+        .json(&PushOpsRequest {
+            ops: vec![valid_op],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn push_ops_rejects_oversized_payload_cipher() {
+    let srv = spawn_test_server().await;
+    let dev = register_device(&srv.storage, b"vault-size", b"dev-1", "tok-size");
+
+    let oversized_payload = vec![0xab; MAX_OP_PAYLOAD_BYTES + 1];
+    let oversized_op = make_signed_op(&dev, b"op-too-big", 1, &oversized_payload);
+    let resp = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev.token)
+        .json(&PushOpsRequest {
+            ops: vec![oversized_op],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let max_ok_payload = vec![0xcd; MAX_OP_PAYLOAD_BYTES];
+    let ok_op = make_signed_op(&dev, b"op-max-ok", 1, &max_ok_payload);
+    let ok_resp = srv
+        .client
+        .post(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev.token)
+        .json(&PushOpsRequest { ops: vec![ok_op] })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rate_limiter_returns_429_and_bounds_tracked_keys() {
+    // Unit-check bounded map size eviction
+    let unit_rl = RateLimiter::new(2, Duration::from_secs(60), 2);
+    assert!(unit_rl.check([1; 32]).is_ok());
+    assert!(unit_rl.check([2; 32]).is_ok());
+    assert!(unit_rl.check([3; 32]).is_ok());
+    assert!(unit_rl.tracked_keys_len() <= 2);
+
+    // HTTP end-to-end check with low threshold so normal tests never flake
+    let cfg = RouterConfig {
+        rate_limiter: RateLimiter::new(2, Duration::from_secs(60), 100),
+        ..RouterConfig::default()
+    };
+    let srv = spawn_test_server_with_config(cfg).await;
+    let dev1 = register_device(&srv.storage, b"vault-rl", b"dev-1", "tok-rl-1");
+    let dev2 = register_device(&srv.storage, b"vault-rl", b"dev-2", "tok-rl-2");
+
+    // First 2 requests from dev1 succeed
+    for _ in 0..2 {
+        let r = srv
+            .client
+            .get(format!("{}/v1/ops", srv.base_url))
+            .bearer_auth(&dev1.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // 3rd request from dev1 exceeds threshold -> 429 Too Many Requests with Retry-After
+    let limited = srv
+        .client
+        .get(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev1.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key(reqwest::header::RETRY_AFTER));
+
+    // Separate token (dev2) still succeeds
+    let dev2_ok = srv
+        .client
+        .get(format!("{}/v1/ops", srv.base_url))
+        .bearer_auth(&dev2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dev2_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn strict_bearer_auth_and_pre_auth_body_limits_and_blob_quota() {
+    let srv = spawn_test_server().await;
+    let dev = register_device(&srv.storage, b"vault-strict", b"dev-1", "tok-strict");
+
+    // Duplicate Authorization header rejected with 401
+    let dup_auth = srv
+        .client
+        .get(format!("{}/v1/ops", srv.base_url))
+        .header("Authorization", format!("Bearer {}", dev.token))
+        .header("Authorization", format!("Bearer {}", dev.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // Direct HeaderMap check for leading/trailing OWS (which HTTP/1.1 wire parsers may trim)
+    for bad_raw in [
+        format!("Bearer  {}", dev.token),
+        format!("Bearer {} ", dev.token),
+        format!(" Bearer {}", dev.token),
+        format!("Bearer\t{}", dev.token),
+        format!("Bearer {} extra", dev.token),
+    ] {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&bad_raw).unwrap(),
+        );
+        assert_eq!(
+            crate::auth::parse_bearer_token(&headers),
+            Err(axum::http::StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    // Extra internal whitespace in Authorization header rejected with 401 over HTTP
+    for bad_header in [
+        format!("Bearer  {}", dev.token),
+        format!("Bearer\t{}", dev.token),
+        format!("Bearer {} extra", dev.token),
+    ] {
+        let resp = srv
+            .client
+            .get(format!("{}/v1/ops", srv.base_url))
+            .header("Authorization", bad_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Pre-auth rejection runs BEFORE body limit / body buffering:
+    // Unauthenticated oversized JSON to /v1/devices/revoke gets 401, not 413.
+    let oversized_revoke_body = vec![b'a'; MAX_REVOKE_JSON_BYTES + 1024];
+    let unauth_oversized = srv
+        .client
+        .post(format!("{}/v1/devices/revoke", srv.base_url))
+        .header("Content-Type", "application/json")
+        .body(oversized_revoke_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_oversized.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated oversized JSON to /v1/devices/revoke gets 413 Payload Too Large.
+    let auth_oversized = srv
+        .client
+        .post(format!("{}/v1/devices/revoke", srv.base_url))
+        .bearer_auth(&dev.token)
+        .header("Content-Type", "application/json")
+        .body(oversized_revoke_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Blob route DefaultBodyLimit overrides default 64 KiB cap (128 KiB succeeds).
+    let large_blob = vec![0x42u8; 128 * 1024];
+    let large_hash = hex::encode(sha256_bytes(&large_blob));
+    let blob_ok = srv
+        .client
+        .put(format!("{}/v1/blobs/{large_hash}", srv.base_url))
+        .bearer_auth(&dev.token)
+        .body(large_blob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blob_ok.status(), StatusCode::CREATED);
+
+    // QuotaExceeded maps to 413 Payload Too Large and writes no file on disk.
+    srv.storage.set_blob_quotas(128 * 1024 + 10, 1024 * 1024);
+    let over_quota_blob = vec![0x99u8; 32];
+    let over_quota_hash = hex::encode(sha256_bytes(&over_quota_blob));
+    let over_quota_resp = srv
+        .client
+        .put(format!("{}/v1/blobs/{over_quota_hash}", srv.base_url))
+        .bearer_auth(&dev.token)
+        .body(over_quota_blob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_quota_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!srv.blob_dir.join(format!("{over_quota_hash}.bin")).exists());
+}
+

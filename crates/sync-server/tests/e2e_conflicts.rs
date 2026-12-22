@@ -100,12 +100,10 @@ async fn two_device_offline_edits_converge_via_lww_and_conflict_copy() {
     let a_acks = device_a.push_outbox().await.expect("A push_outbox");
     assert_eq!(a_acks.len(), 2);
 
-    // Documenting current `VaultDb::decrypt_and_apply_op` behavior:
-    // `VaultDb::decrypt_and_apply_op` currently executes an unconditional
-    // `ON CONFLICT(note_id) DO UPDATE SET ...` without tracking per-note
-    // `(lamport_clock, device_id)` in SQLite. Therefore, blindly calling
-    // `pull_and_apply(0)` applies ops in server-cursor order (B's clock 6 first,
-    // then A's clock 5 second), which leaves A's older clock 5 edit in `notes`.
+    // `VaultDb::decrypt_and_apply_op` enforces LWW `(lamport_clock, device_id)`:
+    // even though `pull_and_apply(0)` applies ops in server-cursor order (B's
+    // clock 6 first, then A's clock 5 second), A's older clock 5 edit does not
+    // overwrite B's higher-clock (6) edit in `notes`.
     let pull_a_raw = device_a.pull_and_apply(0).await.expect("A pull_and_apply");
     assert_eq!(pull_a_raw.ops.len(), 4);
     let notes_a_raw = device_a.db.list_notes().expect("A list_notes");
@@ -114,7 +112,7 @@ async fn two_device_offline_edits_converge_via_lww_and_conflict_copy() {
         .iter()
         .find(|n| n.note_id == shared_note)
         .expect("shared_note present on A");
-    assert_eq!(shared_after_raw_apply.title, "Shared Title (A)");
+    assert_eq!(shared_after_raw_apply.title, "Shared Title (B)");
 
     // Now test CRDT convergence via `crdt::decide_lww` + `NoteOpKind::ConflictCopy`:
     // Reset/inspect pulled ops on Device B using `decide_lww` before applying

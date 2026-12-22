@@ -1,5 +1,6 @@
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA secure_delete = ON;
 
 -- Vault identity & wrapped key material (never stores plaintext passphrase or master key)
 CREATE TABLE IF NOT EXISTS vault_meta (
@@ -23,48 +24,22 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at_ms      INTEGER NOT NULL
 );
 
--- Logical notes; decrypted fields are cached only while unlocked (or kept in memory/SQLCipher)
+-- Logical notes; title/body/tags are AEAD-encrypted at rest in `content_cipher`.
+-- Decrypted fields and FTS5 index are held strictly in memory while unlocked.
 CREATE TABLE IF NOT EXISTS notes (
     note_id            BLOB PRIMARY KEY,
     key_epoch          INTEGER NOT NULL,
-    title_plain        TEXT NOT NULL DEFAULT '',
-    body_plain         TEXT NOT NULL DEFAULT '',
-    tags_json          TEXT NOT NULL DEFAULT '[]',
+    content_cipher     BLOB NOT NULL,               -- v1 || nonce || ciphertext || tag (AAD binds vault_id, note_id, key_epoch, "note_row")
     is_deleted         INTEGER NOT NULL DEFAULT 0,
     conflict_of_id     BLOB,
     updated_at_ms      INTEGER NOT NULL,
+    lamport_clock      INTEGER NOT NULL DEFAULT 0,
+    last_device_id     BLOB NOT NULL DEFAULT X'',
     dirty_sync         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_notes_dirty ON notes(dirty_sync) WHERE dirty_sync = 1;
-
--- Local full-text search index (populate/rebuild only after vault unlock)
-CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
-    title_plain,
-    body_plain,
-    tags_json,
-    content='notes',
-    content_rowid='rowid'
-);
-
--- Keep FTS5 content index synchronized with notes table
-CREATE TRIGGER IF NOT EXISTS trg_notes_ai AFTER INSERT ON notes BEGIN
-    INSERT INTO notes_fts(rowid, title_plain, body_plain, tags_json)
-    VALUES (new.rowid, new.title_plain, new.body_plain, new.tags_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_notes_ad AFTER DELETE ON notes BEGIN
-    INSERT INTO notes_fts(notes_fts, rowid, title_plain, body_plain, tags_json)
-    VALUES ('delete', old.rowid, old.title_plain, old.body_plain, old.tags_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_notes_au AFTER UPDATE ON notes BEGIN
-    INSERT INTO notes_fts(notes_fts, rowid, title_plain, body_plain, tags_json)
-    VALUES ('delete', old.rowid, old.title_plain, old.body_plain, old.tags_json);
-    INSERT INTO notes_fts(rowid, title_plain, body_plain, tags_json)
-    VALUES (new.rowid, new.title_plain, new.body_plain, new.tags_json);
-END;
 
 -- Outbox queue for offline mutations waiting to be pushed over Tailscale
 CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -76,10 +51,12 @@ CREATE TABLE IF NOT EXISTS sync_outbox (
     attempts           INTEGER NOT NULL DEFAULT 0,
     next_retry_ms      INTEGER NOT NULL DEFAULT 0,
     last_error         TEXT,
+    dead_letter        INTEGER NOT NULL DEFAULT 0,
     created_at_ms      INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_outbox_retry ON sync_outbox(next_retry_ms, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_outbox_retry ON sync_outbox(dead_letter, next_retry_ms, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_outbox_entity ON sync_outbox(entity_id, dead_letter);
 
 -- Content-addressed encrypted attachment blobs
 CREATE TABLE IF NOT EXISTS blobs (

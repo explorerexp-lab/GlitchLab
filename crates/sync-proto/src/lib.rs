@@ -76,6 +76,17 @@ pub struct HealthResponse {
     pub version: String,
 }
 
+/// Minimum valid key epoch (1-indexed; epoch 0 is reserved/uninitialized).
+pub const MIN_KEY_EPOCH: u64 = 1;
+
+/// Maximum key epoch representable as a signed 64-bit integer in SQLite (`i64::MAX`).
+pub const MAX_KEY_EPOCH: u64 = i64::MAX as u64;
+
+/// Returns `true` if `epoch` is within the valid epoch range `[MIN_KEY_EPOCH, MAX_KEY_EPOCH]`.
+pub fn is_valid_key_epoch(epoch: u64) -> bool {
+    (MIN_KEY_EPOCH..=MAX_KEY_EPOCH).contains(&epoch)
+}
+
 /// Builds the canonical domain-separated byte sequence signed by a device's Ed25519 key.
 pub fn canonical_op_signing_bytes(
     vault_id: &[u8],
@@ -110,5 +121,27 @@ mod tests {
         let b = canonical_op_signing_bytes(b"v1", b"op1", b"d1", 2, b"cipher");
         assert_ne!(a, b);
         assert!(a.starts_with(b"vaultnotes-op-v1"));
+    }
+
+    #[test]
+    fn canonical_op_signing_bytes_changes_with_key_epoch() {
+        let e1 = canonical_op_signing_bytes(b"vault-a", b"op-1", b"dev-1", 1, b"payload");
+        let e2 = canonical_op_signing_bytes(b"vault-a", b"op-1", b"dev-1", 2, b"payload");
+        let emax =
+            canonical_op_signing_bytes(b"vault-a", b"op-1", b"dev-1", MAX_KEY_EPOCH, b"payload");
+        assert_ne!(e1, e2);
+        assert_ne!(e1, emax);
+        assert_ne!(e2, emax);
+    }
+
+    #[test]
+    fn key_epoch_validation_bounds() {
+        assert!(!is_valid_key_epoch(0));
+        assert!(is_valid_key_epoch(MIN_KEY_EPOCH));
+        assert!(is_valid_key_epoch(1));
+        assert!(is_valid_key_epoch(42));
+        assert!(is_valid_key_epoch(MAX_KEY_EPOCH));
+        assert!(!is_valid_key_epoch(MAX_KEY_EPOCH + 1));
+        assert!(!is_valid_key_epoch(u64::MAX));
     }
 }

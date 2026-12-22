@@ -287,7 +287,7 @@ pub fn create_vault(
         &wrapped_recovery_key,
         key_epoch,
     )?;
-    db.unlock()?;
+    db.unlock(&master_key)?;
 
     let subkeys = derive_subkeys(&master_key)?;
     let signing_key = DeviceKeypair::from_seed(subkeys.signing_seed);
@@ -364,7 +364,7 @@ pub fn unlock_vault(
     let signing_key = DeviceKeypair::from_seed(subkeys.signing_seed);
     let device_id = signing_key.pubkey_bytes().to_vec();
 
-    db.unlock()?;
+    db.unlock(&master_key)?;
 
     state.session = Some(UnlockedSession {
         master_key,

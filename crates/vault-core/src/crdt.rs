@@ -177,5 +177,35 @@ mod tests {
             123,
         );
         assert!(matches!(op.kind, NoteOpKind::UpsertNote { .. }));
+
+        let del_op = NoteCrdtOp::delete(
+            b"op2".to_vec(),
+            b"n1".to_vec(),
+            1,
+            5,
+            b"dev-a".to_vec(),
+            456,
+        );
+        assert!(matches!(
+            del_op.kind,
+            NoteOpKind::DeleteNote { deleted_at_ms: 456 }
+        ));
+
+        let conflict_op = NoteCrdtOp::conflict_copy(
+            b"op3".to_vec(),
+            b"n2".to_vec(),
+            1,
+            6,
+            b"dev-b".to_vec(),
+            b"n1".to_vec(),
+            "Conflict".into(),
+            "Body 2".into(),
+            vec![],
+            789,
+        );
+        assert!(matches!(
+            conflict_op.kind,
+            NoteOpKind::ConflictCopy { .. }
+        ));
     }
 }

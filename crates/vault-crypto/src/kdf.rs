@@ -9,17 +9,43 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::CryptoError;
+use crate::{decrypt_v2, encrypt_v2, CryptoError};
 
 pub const KEY_LEN: usize = 32;
 pub const SALT_LEN: usize = 16;
 pub const MAX_SALT_LEN: usize = 64;
 
+/// Production Argon2id minimum memory budget (16 MiB).
+pub const PROD_MIN_MEM_KIB: u32 = 16 * 1024;
+/// Production Argon2id maximum memory budget (512 MiB) to bound DoS memory allocation.
+pub const PROD_MAX_MEM_KIB: u32 = 512 * 1024;
+/// Production Argon2id maximum iteration count.
+pub const PROD_MAX_ITERATIONS: u32 = 32;
+/// Production Argon2id maximum parallelism lanes.
+pub const PROD_MAX_PARALLELISM: u32 = 16;
+
+#[cfg(not(test))]
+pub const MIN_MEM_KIB: u32 = PROD_MIN_MEM_KIB;
+#[cfg(test)]
 pub const MIN_MEM_KIB: u32 = 1024;
+
+#[cfg(not(test))]
+pub const MAX_MEM_KIB: u32 = PROD_MAX_MEM_KIB;
+#[cfg(test)]
 pub const MAX_MEM_KIB: u32 = 2 * 1024 * 1024;
+
 pub const MIN_ITERATIONS: u32 = 1;
+
+#[cfg(not(test))]
+pub const MAX_ITERATIONS: u32 = PROD_MAX_ITERATIONS;
+#[cfg(test)]
 pub const MAX_ITERATIONS: u32 = 100;
+
 pub const MIN_PARALLELISM: u32 = 1;
+
+#[cfg(not(test))]
+pub const MAX_PARALLELISM: u32 = PROD_MAX_PARALLELISM;
+#[cfg(test)]
 pub const MAX_PARALLELISM: u32 = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,22 +85,53 @@ impl KdfParams {
     }
 
     pub fn validate(&self) -> Result<(), CryptoError> {
-        if !(MIN_MEM_KIB..=MAX_MEM_KIB).contains(&self.mem_kib) {
+        self.validate_with_bounds(
+            MIN_MEM_KIB,
+            MAX_MEM_KIB,
+            MIN_ITERATIONS,
+            MAX_ITERATIONS,
+            MIN_PARALLELISM,
+            MAX_PARALLELISM,
+        )
+    }
+
+    /// Validates parameters against the tightened production Argon2id bounds.
+    pub fn validate_production(&self) -> Result<(), CryptoError> {
+        self.validate_with_bounds(
+            PROD_MIN_MEM_KIB,
+            PROD_MAX_MEM_KIB,
+            MIN_ITERATIONS,
+            PROD_MAX_ITERATIONS,
+            MIN_PARALLELISM,
+            PROD_MAX_PARALLELISM,
+        )
+    }
+
+    fn validate_with_bounds(
+        &self,
+        min_mem_kib: u32,
+        max_mem_kib: u32,
+        min_iterations: u32,
+        max_iterations: u32,
+        min_parallelism: u32,
+        max_parallelism: u32,
+    ) -> Result<(), CryptoError> {
+        if !(min_mem_kib..=max_mem_kib).contains(&self.mem_kib) {
             return Err(CryptoError::Kdf(format!(
                 "mem_kib {} out of allowed range {}..={}",
-                self.mem_kib, MIN_MEM_KIB, MAX_MEM_KIB
+                self.mem_kib, min_mem_kib, max_mem_kib
             )));
         }
-        if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&self.iterations) {
+        if !(min_iterations..=max_iterations).contains(&self.iterations) {
             return Err(CryptoError::Kdf(format!(
                 "iterations {} out of allowed range {}..={}",
-                self.iterations, MIN_ITERATIONS, MAX_ITERATIONS
+                self.iterations, min_iterations, max_iterations
             )));
         }
-        if !(MIN_PARALLELISM..=MAX_PARALLELISM).contains(&self.parallelism) {
+        if !(min_parallelism..=max_parallelism).contains(&self.parallelism) {
             return Err(CryptoError::Kdf(format!(
                 "parallelism {} out of allowed range {}..={}",
-                self.parallelism, MIN_PARALLELISM, MAX_PARALLELISM
+                self.parallelism, min_parallelism, max_parallelism
             )));
         }
         let min_mem_for_lanes = self.parallelism.saturating_mul(8);
@@ -141,11 +198,29 @@ impl AsRef<[u8]> for Kek {
     }
 }
 
+/// Legacy v1 subkeys derived from the vault `MasterKey`.
+///
+/// **Deprecated for signing keys:** `signing_seed` was derived from the shared
+/// `MasterKey` in v1, which prevented per-device signing key isolation and
+/// revocation. New code MUST use [`derive_subkeys_for_epoch`] (returning
+/// [`EpochSubkeys`] with only encryption/blob keys) together with
+/// [`crate::signing::generate_signing_keypair`] for per-device Ed25519 keys.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct DerivedSubkeys {
     pub enc_key: [u8; KEY_LEN],
     pub blob_key: [u8; KEY_LEN],
+    /// Deprecated v1-compatibility seed; per-device keys MUST use `generate_signing_keypair()`.
     pub signing_seed: [u8; KEY_LEN],
+}
+
+/// Epoch-scoped encryption subkeys derived from a vault [`MasterKey`] via HKDF-SHA256.
+///
+/// Intentionally omits any signing key material: per-device Ed25519 keys MUST be
+/// generated independently with [`crate::signing::generate_signing_keypair`].
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct EpochSubkeys {
+    pub enc_key: [u8; KEY_LEN],
+    pub blob_key: [u8; KEY_LEN],
 }
 
 pub fn generate_master_key() -> MasterKey {
@@ -167,7 +242,10 @@ pub fn derive_kek(passphrase: &str, params: &KdfParams) -> Result<Kek, CryptoErr
     Ok(out)
 }
 
-/// Derives domain-separated subkeys from the 256-bit vault master key using HKDF-SHA256.
+/// Derives legacy v1 domain-separated subkeys from the 256-bit vault master key using HKDF-SHA256.
+///
+/// Kept intact for v1 backwards compatibility; `signing_seed` is deprecated/v1-compat
+/// and per-device keys MUST use [`crate::signing::generate_signing_keypair`].
 pub fn derive_subkeys(master_key: &MasterKey) -> Result<DerivedSubkeys, CryptoError> {
     let hk = Hkdf::<Sha256>::new(Some(b"vaultnotes-kdf-v1"), master_key.as_bytes());
     let mut subkeys = DerivedSubkeys {
@@ -186,10 +264,105 @@ pub fn derive_subkeys(master_key: &MasterKey) -> Result<DerivedSubkeys, CryptoEr
     Ok(subkeys)
 }
 
+/// Derives epoch-scoped `enc_key` and `blob_key` from `master_key` using HKDF-SHA256,
+/// binding `key_epoch.to_be_bytes()` into both the HKDF salt and info strings.
+///
+/// Does NOT derive any signing key material from the shared `MasterKey`; per-device
+/// signing keys MUST be generated independently via [`crate::signing::generate_signing_keypair`].
+pub fn derive_subkeys_for_epoch(
+    master_key: &MasterKey,
+    key_epoch: u64,
+) -> Result<EpochSubkeys, CryptoError> {
+    let epoch_be = key_epoch.to_be_bytes();
+
+    let mut salt = [0u8; 18 + 8];
+    salt[..18].copy_from_slice(b"vaultnotes-kdf-v2\0");
+    salt[18..].copy_from_slice(&epoch_be);
+    let hk = Hkdf::<Sha256>::new(Some(&salt), master_key.as_bytes());
+
+    let mut subkeys = EpochSubkeys {
+        enc_key: [0u8; KEY_LEN],
+        blob_key: [0u8; KEY_LEN],
+    };
+
+    let mut enc_info = [0u8; 22 + 8];
+    enc_info[..22].copy_from_slice(b"vaultnotes/enc_key/v2\0");
+    enc_info[22..].copy_from_slice(&epoch_be);
+    hk.expand(&enc_info, &mut subkeys.enc_key)
+        .map_err(|e| CryptoError::Kdf(format!("hkdf expand enc_key: {e}")))?;
+
+    let mut blob_info = [0u8; 23 + 8];
+    blob_info[..23].copy_from_slice(b"vaultnotes/blob_key/v2\0");
+    blob_info[23..].copy_from_slice(&epoch_be);
+    hk.expand(&blob_info, &mut subkeys.blob_key)
+        .map_err(|e| CryptoError::Kdf(format!("hkdf expand blob_key: {e}")))?;
+
+    Ok(subkeys)
+}
+
+/// Wraps a vault [`MasterKey`] under a [`Kek`] using v2 epoch-aware AEAD framing,
+/// binding `vault_id` and `key_epoch` in domain-separated AAD (`purpose = "kek_wrap"`).
+/// Rejects empty `vault_id`.
+pub fn wrap_master_key_with_kek(
+    vault_id: &[u8],
+    key_epoch: u64,
+    kek: &Kek,
+    master_key: &MasterKey,
+) -> Result<Vec<u8>, CryptoError> {
+    if vault_id.is_empty() {
+        return Err(CryptoError::Kdf("vault_id must not be empty".into()));
+    }
+    encrypt_v2(
+        kek,
+        key_epoch,
+        vault_id,
+        b"master_key",
+        "kek_wrap",
+        master_key.as_bytes(),
+    )
+}
+
+/// Unwraps a vault [`MasterKey`] previously wrapped by [`wrap_master_key_with_kek`],
+/// verifying `vault_id` and `key_epoch` in the v2 frame header and AEAD AAD.
+/// Rejects empty `vault_id`.
+pub fn unwrap_master_key_with_kek(
+    vault_id: &[u8],
+    key_epoch: u64,
+    kek: &Kek,
+    wrapped_master_key: &[u8],
+) -> Result<MasterKey, CryptoError> {
+    if vault_id.is_empty() {
+        return Err(CryptoError::Kdf("vault_id must not be empty".into()));
+    }
+    let plain = decrypt_v2(
+        kek,
+        key_epoch,
+        vault_id,
+        b"master_key",
+        "kek_wrap",
+        wrapped_master_key,
+    )?;
+    MasterKey::from_bytes(&plain)
+}
+
+/// Re-wraps an existing wrapped [`MasterKey`] from `(old_key_epoch, old_kek)` to
+/// `(new_key_epoch, new_kek)` under the same `vault_id`.
+pub fn rewrap_master_key(
+    vault_id: &[u8],
+    old_key_epoch: u64,
+    new_key_epoch: u64,
+    old_kek: &Kek,
+    new_kek: &Kek,
+    wrapped_master_key: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let master_key =
+        unwrap_master_key_with_kek(vault_id, old_key_epoch, old_kek, wrapped_master_key)?;
+    wrap_master_key_with_kek(vault_id, new_key_epoch, new_kek, &master_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build_aad, decrypt_v1, encrypt_v1};
 
     fn fast_params() -> KdfParams {
         KdfParams {
@@ -204,6 +377,7 @@ mod tests {
     fn default_params_are_valid() {
         let params = KdfParams::default_with_random_salt();
         assert!(params.validate().is_ok());
+        assert!(params.validate_production().is_ok());
         assert_eq!(params.decode_salt().unwrap().len(), SALT_LEN);
     }
 
@@ -266,6 +440,31 @@ mod tests {
     }
 
     #[test]
+    fn production_kdf_bounds_reject_weak_and_oversized_budgets() {
+        let mut p = fast_params();
+        // Fast test params (1 MiB) pass test validate(), but must fail production bounds.
+        assert!(p.validate().is_ok());
+        assert!(p.validate_production().is_err());
+
+        p.mem_kib = PROD_MIN_MEM_KIB - 1;
+        assert!(p.validate_production().is_err());
+
+        p.mem_kib = PROD_MIN_MEM_KIB;
+        assert!(p.validate_production().is_ok());
+
+        p.mem_kib = PROD_MAX_MEM_KIB + 1;
+        assert!(p.validate_production().is_err());
+
+        p.mem_kib = PROD_MAX_MEM_KIB;
+        p.iterations = PROD_MAX_ITERATIONS + 1;
+        assert!(p.validate_production().is_err());
+
+        p.iterations = 3;
+        p.parallelism = PROD_MAX_PARALLELISM + 1;
+        assert!(p.validate_production().is_err());
+    }
+
+    #[test]
     fn wrong_passphrase_cannot_unwrap_master_key() {
         let params = fast_params();
         let kek_right = derive_kek("correct-passphrase", &params).unwrap();
@@ -273,9 +472,8 @@ mod tests {
         assert_ne!(kek_right.as_bytes(), kek_wrong.as_bytes());
 
         let master = generate_master_key();
-        let aad = build_aad(b"vault-1", b"master_key", "kek_wrap");
-        let wrapped = encrypt_v1(&kek_right, &aad, master.as_bytes()).unwrap();
-        assert!(decrypt_v1(&kek_wrong, &aad, &wrapped).is_err());
+        let wrapped = wrap_master_key_with_kek(b"vault-1", 1, &kek_right, &master).unwrap();
+        assert!(unwrap_master_key_with_kek(b"vault-1", 1, &kek_wrong, &wrapped).is_err());
     }
 
     #[test]
@@ -298,6 +496,99 @@ mod tests {
     }
 
     #[test]
+    fn epoch_subkeys_separate_epochs_and_omit_signing_seed() {
+        // Compile-time check that EpochSubkeys has only enc_key and blob_key (no signing_seed).
+        let check_fields = |s: EpochSubkeys| -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
+            let EpochSubkeys { enc_key, blob_key } = s;
+            (enc_key, blob_key)
+        };
+
+        let master = generate_master_key();
+        let e1a = derive_subkeys_for_epoch(&master, 1).unwrap();
+        let e1b = derive_subkeys_for_epoch(&master, 1).unwrap();
+        let e2 = derive_subkeys_for_epoch(&master, 2).unwrap();
+        let v1 = derive_subkeys(&master).unwrap();
+
+        assert_eq!(e1a.enc_key, e1b.enc_key);
+        assert_eq!(e1a.blob_key, e1b.blob_key);
+
+        // Epoch 1 != Epoch 2
+        assert_ne!(e1a.enc_key, e2.enc_key);
+        assert_ne!(e1a.blob_key, e2.blob_key);
+        // enc_key != blob_key
+        assert_ne!(e1a.enc_key, e1a.blob_key);
+        // Epoch v2 keys differ from v1 legacy subkeys
+        assert_ne!(e1a.enc_key, v1.enc_key);
+        assert_ne!(e1a.blob_key, v1.blob_key);
+
+        let (k1, k2) = check_fields(e1a);
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn kek_wrap_unwrap_and_rewrap_roundtrip_and_rejects_wrong_epoch_or_vault() {
+        let params = fast_params();
+        let old_kek = derive_kek("old-passphrase", &params).unwrap();
+        let new_kek = derive_kek("new-passphrase", &params).unwrap();
+        let master = generate_master_key();
+        let vault_id = b"vault-kek-test";
+
+        // Empty vault_id must be rejected on wrap, unwrap, and rewrap.
+        assert!(matches!(
+            wrap_master_key_with_kek(b"", 1, &old_kek, &master),
+            Err(CryptoError::Kdf(_))
+        ));
+        assert!(matches!(
+            unwrap_master_key_with_kek(b"", 1, &old_kek, b"ignored"),
+            Err(CryptoError::Kdf(_))
+        ));
+        assert!(matches!(
+            rewrap_master_key(b"", 1, 2, &old_kek, &new_kek, b"ignored"),
+            Err(CryptoError::Kdf(_))
+        ));
+
+        let wrapped = wrap_master_key_with_kek(vault_id, 1, &old_kek, &master).unwrap();
+        let unwrapped = unwrap_master_key_with_kek(vault_id, 1, &old_kek, &wrapped).unwrap();
+        assert_eq!(unwrapped.as_bytes(), master.as_bytes());
+
+        // Wrong key_epoch, tampered epoch header, wrong vault_id, and wrong KEK must fail.
+        assert!(matches!(
+            unwrap_master_key_with_kek(vault_id, 2, &old_kek, &wrapped),
+            Err(CryptoError::InvalidFrame(_))
+        ));
+        let mut tampered_epoch = wrapped.clone();
+        tampered_epoch[1..9].copy_from_slice(&2u64.to_be_bytes());
+        assert!(matches!(
+            unwrap_master_key_with_kek(vault_id, 2, &old_kek, &tampered_epoch),
+            Err(CryptoError::Decrypt)
+        ));
+        assert!(matches!(
+            unwrap_master_key_with_kek(b"other-vault", 1, &old_kek, &wrapped),
+            Err(CryptoError::Decrypt)
+        ));
+        assert!(matches!(
+            unwrap_master_key_with_kek(vault_id, 1, &new_kek, &wrapped),
+            Err(CryptoError::Decrypt)
+        ));
+
+        // Rewrap to epoch 2 under new_kek
+        let rewrapped =
+            rewrap_master_key(vault_id, 1, 2, &old_kek, &new_kek, &wrapped).unwrap();
+        let unwrapped_v2 = unwrap_master_key_with_kek(vault_id, 2, &new_kek, &rewrapped).unwrap();
+        assert_eq!(unwrapped_v2.as_bytes(), master.as_bytes());
+
+        // Old epoch / old KEK cannot unwrap the rewrapped ciphertext.
+        assert!(matches!(
+            unwrap_master_key_with_kek(vault_id, 1, &new_kek, &rewrapped),
+            Err(CryptoError::InvalidFrame(_))
+        ));
+        assert!(matches!(
+            unwrap_master_key_with_kek(vault_id, 2, &old_kek, &rewrapped),
+            Err(CryptoError::Decrypt)
+        ));
+    }
+
+    #[test]
     fn zeroize_wipes_key_material() {
         let mut master = MasterKey([0xAA; KEY_LEN]);
         master.zeroize();
@@ -316,5 +607,13 @@ mod tests {
         assert_eq!(subkeys.enc_key, [0u8; KEY_LEN]);
         assert_eq!(subkeys.blob_key, [0u8; KEY_LEN]);
         assert_eq!(subkeys.signing_seed, [0u8; KEY_LEN]);
+
+        let mut epoch_subkeys = EpochSubkeys {
+            enc_key: [0x44; KEY_LEN],
+            blob_key: [0x55; KEY_LEN],
+        };
+        epoch_subkeys.zeroize();
+        assert_eq!(epoch_subkeys.enc_key, [0u8; KEY_LEN]);
+        assert_eq!(epoch_subkeys.blob_key, [0u8; KEY_LEN]);
     }
 }

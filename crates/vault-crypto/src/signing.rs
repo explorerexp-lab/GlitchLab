@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::CryptoError;
 
@@ -8,6 +8,8 @@ use crate::CryptoError;
 pub struct DeviceKeypair {
     pub signing_key: SigningKey,
 }
+
+impl ZeroizeOnDrop for DeviceKeypair {}
 
 impl DeviceKeypair {
     pub fn verifying_key(&self) -> VerifyingKey {
@@ -19,7 +21,12 @@ impl DeviceKeypair {
     }
 
     pub fn from_seed(mut seed: [u8; 32]) -> Self {
-        let signing_key = SigningKey::from_bytes(&seed);
+        Self::from_seed_zeroizing(&mut seed)
+    }
+
+    /// Constructs a `DeviceKeypair` from `seed` and zeroizes the caller's seed buffer in place.
+    pub fn from_seed_zeroizing(seed: &mut [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(seed);
         seed.zeroize();
         Self { signing_key }
     }
@@ -38,7 +45,7 @@ pub fn verify_signature(pubkey: &[u8], message: &[u8], signature: &[u8]) -> Resu
     let pk_bytes: [u8; 32] = pubkey
         .try_into()
         .map_err(|_| CryptoError::InvalidKeyLength)?;
-    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| CryptoError::InvalidKeyLength)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
 
     let sig_bytes: [u8; 64] = signature
         .try_into()
@@ -126,6 +133,50 @@ mod tests {
         assert!(matches!(
             verify_signature(&kp.pubkey_bytes(), msg, &malleable_sig),
             Err(CryptoError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn from_seed_zeroizing_wipes_caller_buffer_and_matches_from_seed() {
+        let original = [0x9Cu8; 32];
+        let expected = DeviceKeypair::from_seed(original);
+
+        let mut buf = original;
+        let kp = DeviceKeypair::from_seed_zeroizing(&mut buf);
+        assert_eq!(buf, [0u8; 32]);
+        assert_eq!(kp.pubkey_bytes(), expected.pubkey_bytes());
+
+        let msg = b"zeroizing-seed-test";
+        let sig = sign_bytes(&kp, msg);
+        assert!(verify_signature(&kp.pubkey_bytes(), msg, &sig).is_ok());
+    }
+
+    #[test]
+    fn device_keypair_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SigningKey>();
+        assert_zeroize_on_drop::<DeviceKeypair>();
+    }
+
+    #[test]
+    fn rejects_invalid_curve_point_pubkey() {
+        let kp = generate_signing_keypair();
+        let msg = b"curve-point-check";
+        let sig = sign_bytes(&kp, msg);
+
+        // Find a 32-byte value that fails Edwards point decompression.
+        let invalid_point = (0u8..=255)
+            .map(|b| {
+                let mut bytes = [0u8; 32];
+                bytes[0] = b;
+                bytes
+            })
+            .find(|bytes| VerifyingKey::from_bytes(bytes).is_err())
+            .expect("must find non-curve-point 32-byte encoding");
+
+        assert!(matches!(
+            verify_signature(&invalid_point, msg, &sig),
+            Err(CryptoError::InvalidPublicKey)
         ));
     }
 }
