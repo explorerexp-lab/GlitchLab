@@ -23,3 +23,5 @@ vault-crypto = { path = "../vault-crypto" }
 
 [dev-dependencies]
 reqwest.workspace = true
+uuid.workspace = true
+vault-core = { path = "../vault-core" }

@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VaultNotes Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Lock / Unlock & Create Vault Screen -->
+    <section id="auth-screen" class="auth-screen" aria-label="Vault authentication">
+      <div class="auth-card">
+        <header class="auth-header">
+          <div class="brand-row">
+            <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="4" y="10" width="16" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+              <path d="M8 10V7a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="2" />
+              <circle cx="12" cy="15.5" r="1.5" fill="currentColor" />
+            </svg>
+            <h1>VaultNotes</h1>
+          </div>
+          <p class="auth-subtitle">Local-first end-to-end encrypted notes</p>
+          <div id="mock-badge-auth" class="mock-badge is-hidden">
+            Standalone Preview (Mock Backend &bull; demo passphrase: <code>vault</code>)
+          </div>
+        </header>
+
+        <div class="auth-tabs" role="tablist" aria-label="Vault mode">
+          <button id="tab-unlock" class="auth-tab is-active" type="button" role="tab" aria-selected="true">
+            Unlock Vault
+          </button>
+          <button id="tab-create" class="auth-tab" type="button" role="tab" aria-selected="false">
+            Create Vault
+          </button>
+        </div>
+
+        <!-- Unlock Form -->
+        <form id="unlock-form" class="auth-form" autocomplete="off">
+          <div class="field-group">
+            <label for="unlock-passphrase">Master Passphrase</label>
+            <input
+              id="unlock-passphrase"
+              type="password"
+              placeholder="Enter your vault passphrase"
+              required
+              autocomplete="current-password"
+            />
+          </div>
+          <p id="unlock-error" class="form-error is-hidden" role="alert"></p>
+          <button id="unlock-submit" type="submit" class="btn btn-primary btn-full">
+            Unlock Vault
+          </button>
+        </form>
+
+        <!-- Create Vault Form -->
+        <form id="create-form" class="auth-form is-hidden" autocomplete="off">
+          <div class="field-group">
+            <label for="create-passphrase">Choose Master Passphrase</label>
+            <input
+              id="create-passphrase"
+              type="password"
+              placeholder="At least 8 characters recommended"
+              required
+              autocomplete="new-password"
+            />
+          </div>
+          <div class="field-group">
+            <label for="create-passphrase-confirm">Confirm Passphrase</label>
+            <input
+              id="create-passphrase-confirm"
+              type="password"
+              placeholder="Re-enter passphrase"
+              required
+              autocomplete="new-password"
+            />
+          </div>
+          <p id="create-error" class="form-error is-hidden" role="alert"></p>
+          <button id="create-submit" type="submit" class="btn btn-primary btn-full">
+            Create Encrypted Vault
+          </button>
+        </form>
+
+        <!-- One-time 24-word Recovery Phrase Display -->
+        <div id="recovery-panel" class="recovery-panel is-hidden" aria-live="polite">
+          <div class="recovery-warning">
+            <strong>Save your 24-word recovery phrase now.</strong>
+            <span>It is shown only once and never stored in plaintext. Keep it offline.</span>
+          </div>
+          <ol id="recovery-words" class="recovery-grid"></ol>
+          <div class="recovery-actions">
+            <button id="copy-recovery-btn" type="button" class="btn btn-secondary">
+              Copy Phrase
+            </button>
+            <span id="copy-recovery-status" class="status-hint" aria-live="polite"></span>
+          </div>
+          <label class="ack-checkbox">
+            <input id="recovery-ack" type="checkbox" />
+            <span>I have saved my 24-word recovery phrase offline and understand it will not be shown again.</span>
+          </label>
+          <button id="enter-vault-btn" type="button" class="btn btn-primary btn-full" disabled>
+            Continue to Vault
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Workspace -->
+    <section id="workspace-screen" class="workspace-screen is-hidden" aria-label="VaultNotes workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <svg class="brand-icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="4" y="10" width="16" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+            <path d="M8 10V7a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="2" />
+          </svg>
+          <span class="topbar-title">VaultNotes</span>
+          <span id="mock-badge-main" class="mock-pill is-hidden">Mock</span>
+        </div>
+
+        <div class="topbar-right">
+          <div id="sync-badge" class="sync-badge sync-offline" title="Sync status">
+            <span class="sync-dot" aria-hidden="true"></span>
+            <span id="sync-badge-text">Offline</span>
+          </div>
+          <button id="lock-btn" type="button" class="btn btn-secondary btn-sm">
+            Lock
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace-body">
+        <!-- Sidebar: Search + Note List -->
+        <aside class="sidebar" aria-label="Notes list">
+          <div class="sidebar-controls">
+            <div class="search-wrap">
+              <input
+                id="search-input"
+                type="search"
+                placeholder="Search notes..."
+                aria-label="Search notes"
+              />
+            </div>
+            <button id="new-note-btn" type="button" class="btn btn-primary btn-sm">
+              + New Note
+            </button>
+          </div>
+          <ul id="note-list" class="note-list" role="listbox" aria-label="Notes"></ul>
+          <div id="empty-list-msg" class="empty-list is-hidden">No matching notes.</div>
+        </aside>
+
+        <!-- Main Editor + Conflict Diff Panel -->
+        <main class="editor-pane">
+          <div id="editor-empty" class="editor-empty">
+            <p>Select a note from the sidebar or create a new note.</p>
+          </div>
+
+          <div id="editor-container" class="editor-container is-hidden">
+            <!-- Conflict Diff View Panel -->
+            <section id="conflict-panel" class="conflict-panel is-hidden" aria-label="Sync conflict resolution">
+              <div class="conflict-header">
+                <div>
+                  <strong>Sync Conflict Detected</strong>
+                  <span class="conflict-sub">Compare the original note and conflict copy side-by-side, then choose which version to keep.</span>
+                </div>
+              </div>
+              <div class="conflict-grid">
+                <div class="conflict-col">
+                  <div class="conflict-col-head">
+                    <span class="conflict-label">Original Note</span>
+                    <span id="conflict-orig-meta" class="conflict-meta"></span>
+                  </div>
+                  <div id="conflict-orig-title" class="conflict-title"></div>
+                  <div id="conflict-orig-tags" class="conflict-tags"></div>
+                  <pre id="conflict-orig-body" class="conflict-body"></pre>
+                  <button id="keep-original-btn" type="button" class="btn btn-secondary btn-sm">
+                    Keep Original
+                  </button>
+                </div>
+                <div class="conflict-col">
+                  <div class="conflict-col-head">
+                    <span class="conflict-label conflict-label-alt">Conflict Copy</span>
+                    <span id="conflict-copy-meta" class="conflict-meta"></span>
+                  </div>
+                  <div id="conflict-copy-title" class="conflict-title"></div>
+                  <div id="conflict-copy-tags" class="conflict-tags"></div>
+                  <pre id="conflict-copy-body" class="conflict-body"></pre>
+                  <button id="keep-conflict-btn" type="button" class="btn btn-primary btn-sm">
+                    Keep Conflict Copy
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Editor Toolbar -->
+            <div class="editor-toolbar">
+              <span id="save-status" class="save-status" aria-live="polite">Saved</span>
+              <div class="editor-actions">
+                <button id="save-btn" type="button" class="btn btn-primary btn-sm">Save</button>
+                <button id="export-vault-btn" type="button" class="btn btn-secondary btn-sm" title="Export encrypted .vault archive">
+                  Export .vault
+                </button>
+                <button id="export-md-btn" type="button" class="btn btn-secondary btn-sm" title="Export plaintext Markdown (.md)">
+                  Export .md
+                </button>
+                <button id="delete-btn" type="button" class="btn btn-danger btn-sm">Delete</button>
+              </div>
+            </div>
+
+            <!-- Delete Confirmation Bar -->
+            <div id="delete-confirm-bar" class="delete-confirm-bar is-hidden" role="alert">
+              <span>Delete this note? This action will be synced as a tombstone.</span>
+              <div class="delete-confirm-actions">
+                <button id="delete-confirm-yes" type="button" class="btn btn-danger btn-sm">Confirm Delete</button>
+                <button id="delete-confirm-no" type="button" class="btn btn-secondary btn-sm">Cancel</button>
+              </div>
+            </div>
+
+            <!-- Note Fields -->
+            <div class="editor-fields">
+              <input
+                id="note-title"
+                type="text"
+                class="note-title-input"
+                placeholder="Note title"
+                aria-label="Note title"
+              />
+              <div class="tags-row">
+                <label for="note-tags" class="tags-label">Tags</label>
+                <input
+                  id="note-tags"
+                  type="text"
+                  class="note-tags-input"
+                  placeholder="comma, separated, tags"
+                  aria-label="Note tags"
+                />
+              </div>
+              <textarea
+                id="note-body"
+                class="note-body-input"
+                placeholder="Write your encrypted note in Markdown..."
+                aria-label="Note body"
+              ></textarea>
+            </div>
+          </div>
+        </main>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

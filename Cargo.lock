@@ -1436,6 +1436,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "vault-core",
  "vault-crypto",
 ]
 

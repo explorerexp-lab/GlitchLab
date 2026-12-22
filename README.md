@@ -30,3 +30,36 @@ VAULTNOTES_DB=./sync-server.db \
 VAULTNOTES_BLOB_DIR=./blobs \
 cargo run -p sync-server
 ```
+
+## Homelab Tailscale Deployment & Backups
+
+### Deploy with Tailscale Sidecar
+
+Start the blind relay and its Tailscale sidecar using `TS_AUTHKEY`:
+
+```bash
+TS_AUTHKEY=tskey-auth-... docker compose -f docker/compose.tailscale.yml up -d --build
+```
+
+Once connected to your tailnet, reach the relay via its Tailscale MagicDNS hostname:
+
+```text
+http://vaultnotes-relay.<tailnet>.ts.net:8080
+```
+
+### Verify Sync & Blind Storage
+
+Run the smoke sync test and blind-DB verification script:
+
+```bash
+./scripts/smoke-tailscale-sync.sh
+./scripts/verify-blind-db.sh
+```
+
+### Backups
+
+Back up both the SQLite WAL database and the blob directory consistently:
+
+- **SQLite WAL**: Run `PRAGMA wal_checkpoint(TRUNCATE);` before copying the database file, or use `sqlite3 /data/sync-server.db ".backup '/backup/sync-server.db'"` for a hot consistent snapshot.
+- **Blobs**: Copy `/data/blobs` alongside the database snapshot.
+- **Zero-knowledge note**: Relay backups contain only opaque ciphertext and metadata; keep your 24-word recovery phrase offline to decrypt them.

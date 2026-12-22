@@ -1,0 +1,28 @@
+[package]
+name = "vaultnotes-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Tauri v2 desktop backend bridge for VaultNotes"
+
+[workspace]
+
+[features]
+default = []
+tauri-app = ["dep:tauri", "dep:tauri-build"]
+
+[dependencies]
+base64 = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sync-proto = { path = "../../../crates/sync-proto" }
+tauri = { version = "2", optional = true }
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+vault-core = { path = "../../../crates/vault-core" }
+vault-crypto = { path = "../../../crates/vault-crypto" }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }

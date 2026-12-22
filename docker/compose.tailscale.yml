@@ -17,14 +17,34 @@ services:
     network_mode: service:tailscale
     depends_on:
       - tailscale
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       - VAULTNOTES_BIND=0.0.0.0:8080
       - VAULTNOTES_DB=/data/sync-server.db
       - VAULTNOTES_BLOB_DIR=/data/blobs
     volumes:
       - sync-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
 
+# Backing up /data (sync-data volume):
+#   /data holds the SQLite database (/data/sync-server.db) and encrypted blobs (/data/blobs).
+#   For a consistent snapshot, stop sync-server before archiving, then restart it:
+#     docker compose -f docker/compose.tailscale.yml stop sync-server
+#     docker run --rm -v docker_sync-data:/data:ro -v "$(pwd)":/backup alpine \
+#       tar czf /backup/vaultnotes-data-$(date +%F).tar.gz -C /data .
+#     docker compose -f docker/compose.tailscale.yml start sync-server
 volumes:
   tailscale-state:
   sync-data:

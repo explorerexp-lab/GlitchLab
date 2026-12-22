@@ -1,15 +1,7 @@
-mod auth;
-mod routes;
-mod storage;
-#[cfg(test)]
-mod tests;
-
 use std::net::SocketAddr;
 
+use sync_server::{routes::build_router, storage::Storage};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-
-use crate::routes::build_router;
-use crate::storage::Storage;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
