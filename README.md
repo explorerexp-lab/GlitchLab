@@ -1,5 +1,7 @@
 # VaultNotes
 
+The project inside GlitchLab is called **VaultNotes**. It is a Rust workspace for offline-first encrypted notes, with a local SQLite vault and a relay designed to sync encrypted data. The desktop and mobile shells and the UniFFI and WebAssembly bindings are listed as placeholders.
+
 Offline-first, cross-platform, zero-knowledge notes system designed to sync over
 [Tailscale](https://tailscale.com/) (or any untrusted relay).
 
